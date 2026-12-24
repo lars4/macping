@@ -12,3 +12,9 @@ beat
 alarm.audio
 audio-out
 audio-out-build.log
+history
+events
+last_seen
+outbox/
+pid
+poll

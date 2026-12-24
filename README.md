@@ -8,28 +8,34 @@ firewall.
 
 ```
 You:    status
-Bot:    ✅ Online
-        🔌 On AC power
-        100%; charged
-        ⚙️ CPU 12% · RAM 61% (avg of last 10 min)
-        Uptime: 2 days, 4:12
-        Time: 2026-01-15 21:14:03
+Bot:    ✅ Online · 23 Dec 16:52:00
+        🔌 On AC power since 09:10 (7 h 42 min)
+        Battery 99%, finishing charge
 
-You:    /location
-Bot:    📍 Location via Wi-Fi (±35 m)
-        https://maps.google.com/?q=47.050000,8.300000
-        [map pin]
+        📊 Average of the last 10 min
+        CPU 48% ▲ higher than usual
+           usually 7–20%
+           last 24 h: average 14%, peak 85% (10:30)
+           busiest app: Google Chrome (45% of one core)
+        RAM 70% ● normal
+           usually 62–70%
+           last 24 h: average 67%, peak 74% (15:10)
+
+        ⏱ Up 7 d 23 h
+        💤 No data for 8 h 15 min of the last 24 h (asleep or off)
 ```
 
 ## Features
 
-- **Status on demand** – send any message to get power source, battery level and charging state, mean CPU and RAM usage over the last 10 minutes, uptime and local time.
+- **Status in perspective** – send any message to get power source, battery, CPU, RAM and uptime. CPU and RAM are the average of the last 10 minutes, compared with *your* normal range of the last 7 days and with the last 24 hours. The comparison starts after 6 hours of data.
+- **History** – `/history` shows the last 24 hours as bars, the last 7 days as averages, and what happened: unplugged, plugged in, asleep, off, no internet.
 - **Location on demand** – `/location` returns a map pin. Uses CoreLocation (Wi-Fi positioning, typically 10–50 m) and falls back to IP geolocation (city level).
-- **Watch mode** – `/watch` sends an "alive" ping with the full status every 5 minutes and an alert within about a second of the charger being unplugged (and when it is plugged in again; checked every `POLL` seconds). `/stop` ends it. The mode survives restarts of the agent.
-- **Theft alarm** – in watch mode, unplugging the charger also starts a persistent alarm sound whose volume rises step by step (10 % for 30 s, then 20 %, 30 % … up to a cap). It stops automatically when power is back, or at any time with `/stop`. The alarm always rings through the **built-in speakers**, even if (Bluetooth or wired) headphones are connected; your previous output device and volume are restored afterwards.
-- **Tidy chat** – previous replies and your request are deleted automatically, so the chat only ever shows the latest answer.
+- **Watch mode** – `/watch` sends an "alive" ping with the full status every 5 minutes and an alert within about a second of the charger being unplugged (and when it is plugged in again). `/stop` ends it. The mode survives restarts, and the Mac does not go into idle sleep while it is on.
+- **Theft alarm** – in watch mode, unplugging the charger also starts a persistent alarm sound whose volume rises step by step (10 % for 30 s, then 20 %, 30 % … up to a cap). It stops automatically when power is back, or at any time with `/stop`. The alarm always rings through the **built-in speakers**, even if headphones are connected; your previous output device and volume are restored afterwards. It does not need the network.
+- **Nothing gets lost** – alerts wait in an outbox until Telegram has accepted them, so they arrive even after an outage. Messages you send while the Mac is asleep, offline or restarting are answered later, in order.
+- **Tidy chat** – previous replies and your request are deleted, but only after the new answer has arrived.
 - **Private** – only reacts to messages from your own chat ID; everything else is ignored.
-- **Zero dependencies** – uses only tools that ship with macOS (`bash`, `curl`, `pmset`, `launchctl`). The Xcode Command Line Tools are needed only for the optional helpers (precise location, forcing the built-in speakers).
+- **Zero dependencies** – uses only tools that ship with macOS (`bash`, `awk`, `curl`, `pmset`, `launchctl`). The Xcode Command Line Tools are needed only for the optional helpers (precise location, forcing the built-in speakers).
 
 ## Requirements
 
@@ -64,45 +70,54 @@ Bot:    📍 Location via Wi-Fi (±35 m)
 
 | Message | Reply |
 | --- | --- |
-| anything (e.g. `status`) | Online/power/battery/uptime status |
+| `/status` or any text | Power, battery, CPU and RAM in perspective, uptime |
+| `/history` | Last 24 hours, last 7 days, events |
 | `/location` | Location link and map pin |
 | `/watch` | Start watch mode: status every 5 min, instant alert and rising alarm on unplug |
 | `/stop` | End watch mode and silence the alarm |
+| `/help` | List of commands |
 
-No reply means the Mac is off, asleep or offline.
+No reply means the Mac is off, asleep or offline. It answers as soon as it is back.
+
+### How "usual" is calculated
+
+Every 30 seconds macping takes a CPU and RAM sample and condenses them into 10-minute blocks. The usual range is the middle 80 % of all blocks of the last 7 days. A value is only called higher or lower than usual if it lies outside that range **and** at least 5 points away from the middle.
+
+RAM is app memory + wired + compressed, the same definition as "Memory Used" in Activity Monitor.
 
 ## How it works
 
-```
-Telegram  <--long polling (getUpdates)--  macping.sh  (LaunchAgent, KeepAlive)
-                                              |
-                                              |-- pmset -g batt          power & battery
-                                              |-- top / vm_stat          CPU & RAM samples (every 30 s)
-                                              |-- MacPingLoc.app         CoreLocation fix
-                                              '-- ipinfo.io              IP fallback
-```
+Four small processes share the work, so a slow network never delays the alarm:
+
+| Process | Job |
+| --- | --- |
+| main | receives messages (long polling) and answers them one at a time; restarts a helper if it dies |
+| sampler | measures CPU, RAM and battery every 30 s, keeps the history, notices sleep |
+| watcher | checks the power source every second, rings the alarm |
+| sender | delivers alerts and pings, retries until Telegram has accepted them |
 
 Files live in `~/.macping/`:
 
 | File | Purpose |
 | --- | --- |
 | `config` | `BOT_TOKEN` and `CHAT_ID` (mode 600) |
-| `macping.sh` | the agent script |
+| `macping.sh` | the agent script; settings are at the top |
 | `MacPingLoc.app` | small Swift helper, ad-hoc signed, runs on demand |
 | `audio-out` | small C helper (CoreAudio) that switches the output to the built-in speakers during the alarm |
-| `msg_ids` | IDs of recent bot messages, used for cleanup |
-| `watch` | empty flag file, present while watch mode is on |
-| `beat` | time of the last watch-mode message, drives the 5-minute ping |
-| `alarm`, `alarm.vol`, `alarm.audio` | present only while the alarm rings (loop PID, your volume and output device to restore) |
-| `samples` | CPU/RAM samples (every 30 s, last 10 min) for the rolling average |
-| `err.log` | stderr of the agent |
+| `samples` | samples of the last 2 hours |
+| `history`, `events` | 10-minute blocks and events of the last 30 days |
+| `outbox/` | alerts waiting for delivery |
+| `msg_ids` | IDs of recent messages, used for cleanup |
+| `watch`, `beat` | present while watch mode is on (start time, last ping) |
+| `alarm*` | present only while the alarm rings (loop PID, volume and output device to restore) |
+| `err.log` | problems, with time stamps |
 
 The LaunchAgent is `~/Library/LaunchAgents/com.macping.agent.plist`.
 
 ## Limitations
 
 - **One consumer per bot.** Telegram delivers updates to a single poller or webhook. If another program already polls the same bot (or a webhook is set), macping and that program will conflict. Use a separate bot for macping.
-- **Sleeping Macs don't answer.** A closed MacBook on power normally sleeps. To stay reachable while plugged in, use a clamshell setup or `sudo pmset -c sleep 0`.
+- **Sleeping Macs don't answer.** A closed MacBook on power normally sleeps. Watch mode prevents idle sleep, but closing the lid still puts the Mac to sleep. To stay reachable while plugged in, use a clamshell setup or `sudo pmset -c sleep 0`.
 - **Starts at login.** LaunchAgents run in a user session, so the Mac must be logged in after a reboot (consider enabling automatic login).
 - **The alarm only rings while the Mac is awake.** It rises 10 % every 30 s up to 100 %. It uses the built-in speakers only if the `audio-out` helper was built (needs the Command Line Tools); without it, it plays through whatever output is active. Forcing the speakers while a wired headset is plugged in works on Macs that expose the "Internal Speakers" data source, which is best effort. Adjust `ALARM_START`, `ALARM_STEP`, `ALARM_STEP_SECONDS`, `ALARM_MAX` and `ALARM_SOUND` at the top of `macping.sh`.
 - **Message cleanup is limited to 48 hours** by Telegram. Older messages are left alone.
@@ -132,6 +147,8 @@ launchctl kickstart -k gui/$(id -u)/com.macping.agent
 
 | Symptom | Cause / fix |
 | --- | --- |
+| `chat not found` | You never pressed Start in your bot, or `CHAT_ID` is wrong |
+| `the bot can't send messages to the bot` | `CHAT_ID` is the ID of the bot; it has to be your own |
 | Bot never replies | Another process polls the bot, or you never sent `/start` to it |
 | `CoreLocation failed (ERR not_authorized)` | Run `open ~/.macping/MacPingLoc.app` and allow access |
 | `CoreLocation failed (ERR denied)` | Enable it for *MacPingLoc* in Privacy & Security > Location Services |
@@ -142,7 +159,7 @@ launchctl kickstart -k gui/$(id -u)/com.macping.agent
 
 - Only the configured chat ID gets answers. Keep your bot token private; anyone holding it can read messages sent to the bot.
 - `/location` sends your Mac's position to Telegram. Only use this on a Mac and Telegram account you control.
-- The config file is created with mode 600.
+- The config file is created with mode 600, and the token is never passed on a command line, where other users of the Mac could read it.
 
 ## Uninstall
 

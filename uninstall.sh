@@ -7,7 +7,7 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$PLIST"
-rm -rf "$HOME/.macping"
+rm -rf "${HOME:?}/.macping"
 rm -f /tmp/macping-loc.txt
 
 echo "macping removed."

@@ -11,35 +11,75 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" -ne 0 ]      || { echo "Please run without sudo." >&2; exit 1; }
 
 mkdir -p "$DIR" "$HOME/Library/LaunchAgents"
-install -m 755 "$SRC/macping.sh" "$DIR/macping.sh"
+if [ ! -w "$HOME/Library/LaunchAgents" ] || { [ -e "$PLIST" ] && [ ! -w "$PLIST" ]; }; then
+  echo "Cannot write to $HOME/Library/LaunchAgents (wrong owner, usually from an earlier run with sudo)." >&2
+  echo "Fix it with:" >&2
+  echo "  sudo chown \"\$(id -un)\":staff \"\$HOME/Library/LaunchAgents\"" >&2
+  echo "  sudo rm -f \"$PLIST\"" >&2
+  echo "then run bash install.sh again (without sudo)." >&2
+  exit 1
+fi
 
 # ---- Config -----------------------------------------------------------------
+# The URL goes in through stdin so the token never shows up in the process list.
+API_BASE="${MACPING_API:-https://api.telegram.org}"
+api() {
+  local method=$1; shift
+  printf 'url = "%s/bot%s/%s"\n' "$API_BASE" "$TOKEN" "$method" | curl -K - -s --max-time 15 "$@" || true
+}
+value() { sed -nE "s/^[[:space:]]*$1[[:space:]]*=//p" "$DIR/config" | tail -1 | tr -d "\"' \t\r"; }
+
 if [ ! -f "$DIR/config" ]; then
   echo "Create a bot with @BotFather in Telegram and paste its token."
   read -r -s -p "Bot token: " TOKEN; echo
-  if ! curl -s --max-time 15 "https://api.telegram.org/bot${TOKEN}/getMe" | grep -q '"ok":true'; then
-    echo "Telegram rejected this token." >&2; exit 1
-  fi
+  TOKEN=$(printf '%s' "$TOKEN" | tr -d "\"' \t\r")
+  case "$(api getMe)" in
+    '{"ok":true'*) ;;
+    '') echo "Cannot reach Telegram. Check your internet connection." >&2; exit 1 ;;
+    *)  echo "Telegram rejected this token." >&2; exit 1 ;;
+  esac
 
-  echo "Now send any message to your bot, then press Enter."
+  echo "Now open YOUR bot in Telegram, press Start or send it any message, then press Enter here."
   read -r
-  CHAT_ID=$(curl -s --max-time 15 "https://api.telegram.org/bot${TOKEN}/getUpdates" \
-    | grep -o '"chat":{"id":-\{0,1\}[0-9]*' | tail -1 | sed 's/.*://') || true
-  if [ -z "${CHAT_ID:-}" ]; then
+  CHAT_ID=$(api getUpdates | grep -oE '"chat":\{"id":-?[0-9]+' | tail -1 | sed 's/.*://' || true)
+  if [ -z "$CHAT_ID" ]; then
     read -r -p "Could not detect your chat ID. Enter it manually: " CHAT_ID
   else
     echo "Detected chat ID: $CHAT_ID"
   fi
-
   ( umask 077; printf 'BOT_TOKEN=%s\nCHAT_ID=%s\n' "$TOKEN" "$CHAT_ID" > "$DIR/config" )
 fi
 
+# Check the pair before starting anything, and say what is wrong in plain words.
+TOKEN=$(value BOT_TOKEN); CHAT_ID=$(value CHAT_ID)
+if [ "$CHAT_ID" = "${TOKEN%%:*}" ]; then
+  echo "The CHAT_ID in $DIR/config is the ID of the bot itself (the number before the colon)." >&2
+  echo "It has to be your own ID. Delete the file with  rm $DIR/config  and run this script again." >&2
+  exit 1
+fi
+case "$(api getChat -d "chat_id=$CHAT_ID")" in
+  '{"ok":true'*|'') ;;     # fine, or offline: macping keeps trying on its own
+  *"chat not found"*)
+    echo "Telegram does not know this chat yet. Open your bot in Telegram, press Start, and run this script again." >&2
+    echo "If that does not help, CHAT_ID in $DIR/config is wrong." >&2
+    exit 1 ;;
+  *Unauthorized*)
+    echo "Telegram rejects the BOT_TOKEN in $DIR/config." >&2; exit 1 ;;
+esac
+
 # ---- CoreLocation helper (optional) -----------------------------------------
-if xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; then
+# Rebuilding changes the signature, and macOS would then ask for the location
+# permission again. So keep the existing app unless its source has changed.
+APP="$DIR/MacPingLoc.app"
+if [ -x "$APP/Contents/MacOS/MacPingLoc" ] &&
+   { cmp -s "$SRC/macpingloc.swift" "$DIR/macpingloc.swift" ||
+     { [ ! -f "$DIR/macpingloc.swift" ] && [ "$APP/Contents/MacOS/MacPingLoc" -nt "$SRC/macpingloc.swift" ]; }; }; then
+  cp "$SRC/macpingloc.swift" "$DIR/macpingloc.swift"
+  echo "Location helper is up to date."
+elif xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; then
   TMP="$(mktemp -d)"
   if swiftc -O "$SRC/macpingloc.swift" -o "$TMP/MacPingLoc" 2>"$TMP/swiftc.log"; then
-    APP="$DIR/MacPingLoc.app"
-    rm -rf "$APP"
+    rm -rf "${DIR:?}/MacPingLoc.app"
     mkdir -p "$APP/Contents/MacOS"
     mv "$TMP/MacPingLoc" "$APP/Contents/MacOS/MacPingLoc"
     cat > "$APP/Contents/Info.plist" <<'PLIST_EOF'
@@ -60,6 +100,7 @@ if xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; then
 </plist>
 PLIST_EOF
     codesign --force --sign - "$APP"
+    cp "$SRC/macpingloc.swift" "$DIR/macpingloc.swift"
     LOC_BUILT=1
   else
     echo "Could not build the location helper (see $TMP/swiftc.log)." >&2
@@ -103,12 +144,16 @@ cat > "$PLIST" <<EOF
 EOF
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# Name used by very early versions; two agents would answer everything twice.
+launchctl bootout "gui/$(id -u)/ch.xirvik.macping" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/ch.xirvik.macping.plist"
 # bootout can return before the old process has exited, and bootstrapping too
 # early fails with "Input/output error": wait until the old agent is gone.
 for _ in $(seq 1 30); do
   launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break
   sleep 1
 done
+install -m 755 "$SRC/macping.sh" "$DIR/macping.sh"
 launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || {
   sleep 3
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
