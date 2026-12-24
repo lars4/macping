@@ -32,6 +32,7 @@ Bot:    ✅ Online · 23 Dec 16:52:00
 - **Location on demand** – `/location` returns a map pin. Uses CoreLocation (Wi-Fi positioning, typically 10–50 m) and falls back to IP geolocation (city level).
 - **Watch mode** – `/watch` sends an "alive" ping with the full status every 5 minutes and an alert within about a second of the charger being unplugged (and when it is plugged in again). `/stop` ends it. The mode survives restarts, and the Mac does not go into idle sleep while it is on.
 - **Theft alarm** – in watch mode, unplugging the charger also starts a persistent alarm sound whose volume rises step by step (10 % for 30 s, then 20 %, 30 % … up to a cap). It stops automatically when power is back, or at any time with `/stop`. The alarm always rings through the **built-in speakers**, even if headphones are connected; your previous output device and volume are restored afterwards. It does not need the network.
+- **Low battery warning** – a message at 20 % and again at 10 % when the Mac is not plugged in, also without watch mode. Change or switch off the levels with `LOW_BATTERY` at the top of `macping.sh`.
 - **Silence alarm (optional)** – closing the lid or cutting the Wi-Fi also cuts macping off. With a small script on your own server, the server notices the silence and raises the alarm instead. See [Silence alarm](#silence-alarm).
 - **Nothing gets lost** – alerts wait in an outbox until Telegram has accepted them, so they arrive even after an outage. Messages you send while the Mac is asleep, offline or restarting are answered later, in order.
 - **Tidy chat** – previous replies and your request are deleted, but only after the new answer has arrived.
@@ -131,6 +132,7 @@ Files live in `~/.macping/`:
 | `outbox/` | alerts waiting for delivery |
 | `msg_ids` | IDs of recent messages, used for cleanup |
 | `watch`, `beat` | present while watch mode is on (start time, last ping) |
+| `low` | battery level already warned about |
 | `heart` | time of the last check-in your server has confirmed |
 | `alarm*` | present only while the alarm rings (loop PID, volume and output device to restore) |
 | `err.log` | problems, with time stamps |

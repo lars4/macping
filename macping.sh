@@ -38,6 +38,7 @@ GAP="${GAP:-150}"                         # no sample for this long = asleep or 
 WATCH_INTERVAL="${WATCH_INTERVAL:-300}"   # watch-mode ping interval in seconds (5 min)
 WATCH_KEEP_AWAKE="${WATCH_KEEP_AWAKE:-1}" # 1 = no idle sleep while watch mode is on
 POLL="${POLL:-1}"                         # seconds between power source checks
+LOW_BATTERY="${LOW_BATTERY-20 10}"        # warn at these battery levels (%), empty = never
 HEART_EVERY="${HEART_EVERY:-60}"          # seconds between check-ins with your server
 
 # Alarm (rings while unplugged in watch mode; volume rises step by step)
@@ -58,6 +59,7 @@ CHAT_LOCK="$DIR/chat.lock"       # only one process at a time changes the chat
 PID_FILE="$DIR/pid"
 WATCH_FILE="$DIR/watch"          # exists while watch mode is on (holds the start time)
 BEAT_FILE="$DIR/beat"            # epoch of the last watch-mode message
+LOW_FILE="$DIR/low"              # lowest battery level already warned about
 HEART_FILE="$DIR/heart"          # epoch of the last check-in your server has confirmed
 LOC_APP="$DIR/MacPingLoc.app"
 AUDIO_OUT="$DIR/audio-out"       # CoreAudio helper: forces the built-in speakers
@@ -277,6 +279,21 @@ rollup() {
   awk -v c=$(( t - 7200 )) 'NF==5 && $1>=c' "$SAMPLES" > "$SAMPLES.new" && mv -f "$SAMPLES.new" "$SAMPLES"
 }
 
+# battery_warning PERCENT ON_AC: one message per level while unplugged. Plugging in
+# starts over; the file makes sure that a restart does not repeat a warning.
+battery_warning() {
+  local told level hit=""
+  is_num "$1" || return 0
+  if [ "$2" = 1 ]; then rm -f "$LOW_FILE"; return 0; fi
+  told=$(read_num "$LOW_FILE" 101)
+  for level in $LOW_BATTERY; do
+    if [ "$1" -le "$level" ] && [ "$level" -lt "$told" ]; then hit=$level; told=$level; fi
+  done
+  [ -n "$hit" ] || return 0
+  put "$LOW_FILE" "$hit"
+  alert "🪫 Battery at $1%, and the Mac is not plugged in"
+}
+
 sampler_loop() {
   ROLE=sampler
   local t prev r pct ac kind first=1 failed=0
@@ -296,10 +313,11 @@ sampler_loop() {
     fi
     first=""
     put "$LAST_SEEN" "$t"
+    pct=$(battery_line | grep -o '^[0-9]*%' | tr -d '%')
+    if [ "$(power_src)" = "AC Power" ]; then ac=1; else ac=0; fi
+    battery_warning "$pct" "$ac"
     if [ -n "$r" ]; then
       failed=0
-      pct=$(battery_line | grep -o '^[0-9]*%' | tr -d '%')
-      if [ "$(power_src)" = "AC Power" ]; then ac=1; else ac=0; fi
       echo "$t $r ${pct:--} $ac" >> "$SAMPLES"
     else
       failed=$(( failed + 1 ))
