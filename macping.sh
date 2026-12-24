@@ -9,12 +9,15 @@
 #   /help                  list of commands
 #
 # Config: ~/.macping/config containing BOT_TOKEN=... and CHAT_ID=...
+# Optional: HEARTBEAT_URL=... and HEARTBEAT_KEY=... (see "Silence alarm" in the README)
 #
 # Four processes share the work, so a slow network never delays the alarm:
 #   main     receives and answers messages, one at a time
 #   sampler  measures CPU, RAM and battery and keeps the history
 #   watcher  checks the power source every second, rings the alarm
 #   sender   delivers alerts and pings, and retries until they have arrived
+# With HEARTBEAT_URL set there is a fifth one:
+#   heart    checks in with your server every minute while watch mode is on
 #
 # Written for the bash 3.2 and awk that ship with macOS.
 
@@ -35,6 +38,7 @@ GAP="${GAP:-150}"                         # no sample for this long = asleep or 
 WATCH_INTERVAL="${WATCH_INTERVAL:-300}"   # watch-mode ping interval in seconds (5 min)
 WATCH_KEEP_AWAKE="${WATCH_KEEP_AWAKE:-1}" # 1 = no idle sleep while watch mode is on
 POLL="${POLL:-1}"                         # seconds between power source checks
+HEART_EVERY="${HEART_EVERY:-60}"          # seconds between check-ins with your server
 
 # Alarm (rings while unplugged in watch mode; volume rises step by step)
 ALARM_SOUND="${ALARM_SOUND:-/System/Library/Sounds/Sosumi.aiff}"
@@ -54,6 +58,7 @@ CHAT_LOCK="$DIR/chat.lock"       # only one process at a time changes the chat
 PID_FILE="$DIR/pid"
 WATCH_FILE="$DIR/watch"          # exists while watch mode is on (holds the start time)
 BEAT_FILE="$DIR/beat"            # epoch of the last watch-mode message
+HEART_FILE="$DIR/heart"          # epoch of the last check-in your server has confirmed
 LOC_APP="$DIR/MacPingLoc.app"
 AUDIO_OUT="$DIR/audio-out"       # CoreAudio helper: forces the built-in speakers
 ALARM_FLAG="$DIR/alarm"          # exists while the alarm runs (holds the loop's PID)
@@ -552,12 +557,31 @@ watch_summary() {
   else echo "Watching since $(when "$from") · never unplugged"; fi
 }
 
+# State of the silence alarm, or nothing if none is configured.
+heart_line() {
+  local ok t
+  [ -n "$HEARTBEAT_URL" ] || return 0
+  t=$(now); ok=$(read_num "$HEART_FILE" 0)
+  if [ $(( t - ok )) -le $(( HEART_EVERY * 3 )) ]; then
+    echo "🛰 Silence alarm armed, last check-in $(when "$ok")"
+  elif [ $(( t - $(read_num "$WATCH_FILE" "$t") )) -lt 60 ]; then
+    echo "🛰 Silence alarm is being armed"
+  elif [ "$ok" -gt 0 ]; then
+    echo "⚠️ Silence alarm: your server has not confirmed a check-in since $(when "$ok")"
+  else
+    echo "⚠️ Silence alarm NOT armed: your server does not accept the check-ins (see err.log)"
+  fi
+}
+
 watch_on() {
-  local extra=""
+  local extra="" heart
   [ -s "$WATCH_FILE" ] || put "$WATCH_FILE" "$(now)"
   put "$BEAT_FILE" "$(now)"
   [ "$(power_src)" = "AC Power" ] || extra="
 ⚠️ The Mac is on battery right now. The alarm is armed once you plug it in."
+  heart=$(heart_line)
+  [ -n "$heart" ] && extra="$extra
+$heart"
   post "👁 Watch mode ON: ping every $(dur "$WATCH_INTERVAL"), alert and alarm if unplugged. End with /stop$extra
 
 $(status)"
@@ -610,13 +634,48 @@ watcher_loop() {
   done
 }
 
+# check_in on|off ac|battery: tell your server that the Mac is still there. Only an
+# "ok" counts, so a hotel login page is not mistaken for your server.
+check_in() {
+  local answer pct
+  pct=$(battery_line | grep -o '^[0-9]*%' | tr -d '%')
+  answer=$(printf 'url = "%s"\ndata = "key=%s"\n' "$HEARTBEAT_URL" "$HEARTBEAT_KEY" |
+    curl -K - -s --connect-timeout 10 --max-time 20 \
+      -d "watch=$1" -d "power=$2" -d "battery=$pct" -d "t=$(now)")
+  [ "$answer" = "ok" ] && return 0
+  [ -n "$answer" ] && log_once "your server refused the check-in: $(echo "$answer" | head -1 | cut -c1-100)"
+  return 1
+}
+
+# While watch mode is on: check in every minute, and at once when the power source
+# changes. When it ends: say so once, and repeat until the server has confirmed it,
+# because otherwise the silence would look like a theft.
+heart_loop() {
+  ROLE=heart
+  local t watch power sent="" last=0
+  while kill -0 "$MAIN" 2>/dev/null; do
+    t=$(now); power=ac
+    if [ -f "$WATCH_FILE" ]; then
+      watch=on
+      [ "$(power_src)" = "AC Power" ] || power=battery
+    else watch=off; fi
+    if [ "$watch $power" != "$sent" ] || { [ $watch = on ] && [ $(( t - last )) -ge "$HEART_EVERY" ]; }; then
+      if check_in $watch $power; then
+        sent="$watch $power"; last=$t
+        if [ $watch = on ]; then put "$HEART_FILE" "$t"; else rm -f "$HEART_FILE"; fi
+      else sleep 8; fi
+    fi
+    sleep 2
+  done
+}
+
 MENU='commands=[{"command":"status","description":"Power, battery, CPU and RAM"},{"command":"history","description":"Last 24 hours, 7 days and events"},{"command":"location","description":"Where is the Mac?"},{"command":"watch","description":"Guard mode: pings, unplug alert, alarm"},{"command":"stop","description":"End guard mode and alarm"},{"command":"help","description":"All commands"}]'
 
 # Delivers waiting alerts and the regular watch-mode ping. A file leaves the
 # outbox only after Telegram has accepted the message.
 sender_loop() {
   ROLE=sender
-  local files f n text at rc t pause menu=""
+  local files f n text at rc t pause heart menu=""
   while kill -0 "$MAIN" 2>/dev/null; do
     pause=1; text=""
     t=$(now)
@@ -637,8 +696,13 @@ $(when "${f%%.*}") $(cat "$OUTBOX/$f")"
       if alarm_running; then text="🚨 Still on battery, 🔊 alarm ringing"; else text="💓 Still alive"; fi
     fi
     if [ -n "$text" ]; then
-      [ -f "$WATCH_FILE" ] && text="$text
+      if [ -f "$WATCH_FILE" ]; then
+        text="$text
 👁 $(watch_summary)"
+        heart=$(heart_line)
+        [ -n "$heart" ] && text="$text
+$heart"
+      fi
       post "$text
 
 $(status)"; rc=$?
@@ -714,7 +778,7 @@ handle() {
   esac
 }
 
-# Start the three helpers, and start one again should it ever die.
+# Start the helpers, and start one again should it ever die.
 start_children() {
   if ! kill -0 "${SAMPLER:-x}" 2>/dev/null; then
     [ -n "$SAMPLER" ] && log "sampler had stopped, restarting it"
@@ -728,13 +792,17 @@ start_children() {
     [ -n "$SENDER" ] && { log "sender had stopped, restarting it"; chat_unlock; }
     sender_loop & SENDER=$!
   fi
+  if [ -n "$HEARTBEAT_URL" ] && ! kill -0 "${HEART:-x}" 2>/dev/null; then
+    [ -n "$HEART" ] && log "heart had stopped, restarting it"
+    heart_loop & HEART=$!
+  fi
 }
 
 shut_down() {
   local p
   trap - EXIT TERM INT HUP
   exec 2>/dev/null        # no "Terminated" lines in err.log for a normal stop
-  for p in $POLLER $SAMPLER $WATCHER $SENDER; do stop_tree "$p"; done
+  for p in $POLLER $SAMPLER $WATCHER $SENDER $HEART; do stop_tree "$p"; done
   alarm_off
   chat_unlock
   rm -f "$PID_FILE" "$DIR/poll"
@@ -750,6 +818,8 @@ mkdir -p "$DIR" "$OUTBOX" || exit 1
 [ -r "$CONFIG" ] || { log "cannot read $CONFIG"; exit 1; }
 BOT_TOKEN=$(config_value BOT_TOKEN)
 CHAT_ID=$(config_value CHAT_ID)
+HEARTBEAT_URL=$(config_value HEARTBEAT_URL)
+HEARTBEAT_KEY=$(config_value HEARTBEAT_KEY)
 if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then log "BOT_TOKEN or CHAT_ID missing in $CONFIG"; exit 1; fi
 
 # Two copies would steal each other's messages.
@@ -793,7 +863,7 @@ if [ -f "$WATCH_FILE" ]; then
 fi
 alert "$hello"
 
-SAMPLER=""; WATCHER=""; SENDER=""; POLLER=""
+SAMPLER=""; WATCHER=""; SENDER=""; HEART=""; POLLER=""
 offset=""        # confirms the last handled message, then no longer needed
 tries=0
 net_down=""      # epoch of the first failed poll

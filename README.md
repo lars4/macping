@@ -32,6 +32,7 @@ Bot:    ✅ Online · 23 Dec 16:52:00
 - **Location on demand** – `/location` returns a map pin. Uses CoreLocation (Wi-Fi positioning, typically 10–50 m) and falls back to IP geolocation (city level).
 - **Watch mode** – `/watch` sends an "alive" ping with the full status every 5 minutes and an alert within about a second of the charger being unplugged (and when it is plugged in again). `/stop` ends it. The mode survives restarts, and the Mac does not go into idle sleep while it is on.
 - **Theft alarm** – in watch mode, unplugging the charger also starts a persistent alarm sound whose volume rises step by step (10 % for 30 s, then 20 %, 30 % … up to a cap). It stops automatically when power is back, or at any time with `/stop`. The alarm always rings through the **built-in speakers**, even if headphones are connected; your previous output device and volume are restored afterwards. It does not need the network.
+- **Silence alarm (optional)** – closing the lid or cutting the Wi-Fi also cuts macping off. With a small script on your own server, the server notices the silence and raises the alarm instead. See [Silence alarm](#silence-alarm).
 - **Nothing gets lost** – alerts wait in an outbox until Telegram has accepted them, so they arrive even after an outage. Messages you send while the Mac is asleep, offline or restarting are answered later, in order.
 - **Tidy chat** – previous replies and your request are deleted, but only after the new answer has arrived.
 - **Private** – only reacts to messages from your own chat ID; everything else is ignored.
@@ -85,6 +86,27 @@ Every 30 seconds macping takes a CPU and RAM sample and condenses them into 10-m
 
 RAM is app memory + wired + compressed, the same definition as "Memory Used" in Activity Monitor.
 
+## Silence alarm
+
+While watch mode is on, macping can check in with a server of yours every minute. If the check-ins stop, the server knows that the Mac is asleep, off, offline or gone, and can alert you. Add two lines to `~/.macping/config` and restart macping:
+
+```
+HEARTBEAT_URL=https://example.com/mac.php
+HEARTBEAT_KEY=a-long-random-key
+```
+
+macping sends a POST request with these fields and expects the plain text answer `ok`:
+
+| Field | Value |
+| --- | --- |
+| `key` | your `HEARTBEAT_KEY` |
+| `watch` | `on`, or `off` once when watch mode ends |
+| `power` | `ac` or `battery` |
+| `battery` | percent, may be empty |
+| `t` | time of the check-in (Unix time) |
+
+The server part is up to you: remember the time of the last request with `watch=on`, and let a cron job send you a message if it is older than about three minutes. `watch=off` is repeated until the server has confirmed it, so ending watch mode does not cause a false alarm. In watch mode, macping's messages show whether the silence alarm is armed.
+
 ## How it works
 
 Four small processes share the work, so a slow network never delays the alarm:
@@ -109,6 +131,7 @@ Files live in `~/.macping/`:
 | `outbox/` | alerts waiting for delivery |
 | `msg_ids` | IDs of recent messages, used for cleanup |
 | `watch`, `beat` | present while watch mode is on (start time, last ping) |
+| `heart` | time of the last check-in your server has confirmed |
 | `alarm*` | present only while the alarm rings (loop PID, volume and output device to restore) |
 | `err.log` | problems, with time stamps |
 
