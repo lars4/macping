@@ -34,6 +34,7 @@ Bot:    ✅ Online · 23 Dec 16:52:00
 - **Theft alarm** – in watch mode, unplugging the charger also starts a persistent alarm sound whose volume rises step by step (10 % for 30 s, then 20 %, 30 % … up to a cap). It stops automatically when power is back, or at any time with `/stop`. The alarm always rings through the **built-in speakers**, even if headphones are connected; your previous output device and volume are restored afterwards. It does not need the network.
 - **Low battery warning** – a message at 20 % and again at 10 % when the Mac is not plugged in, also without watch mode. Change or switch off the levels with `LOW_BATTERY` at the top of `macping.sh`.
 - **Silence alarm (optional)** – closing the lid or cutting the Wi-Fi also cuts macping off. With a small script on your own server, the server notices the silence and raises the alarm instead. See [Silence alarm](#silence-alarm).
+- **Watch other programs (optional)** – get an alert when a background program of yours stops working. See [Watching other programs](#watching-other-programs).
 - **Nothing gets lost** – alerts wait in an outbox until Telegram has accepted them, so they arrive even after an outage. Messages you send while the Mac is asleep, offline or restarting are answered later, in order.
 - **Tidy chat** – previous replies and your request are deleted, but only after the new answer has arrived.
 - **Private** – only reacts to messages from your own chat ID; everything else is ignored.
@@ -108,6 +109,20 @@ macping sends a POST request with these fields and expects the plain text answer
 
 The server part is up to you: remember the time of the last request with `watch=on`, and let a cron job send you a message if it is older than about three minutes. `watch=off` is repeated until the server has confirmed it, so ending watch mode does not cause a false alarm. In watch mode, macping's messages show whether the silence alarm is armed.
 
+## Watching other programs
+
+A background program can't tell you that it has crashed, but macping can. The program touches a file in `~/.macping/alive/` regularly, for example every minute:
+
+```bash
+echo ok > ~/.macping/alive/Backup
+```
+
+The file name is what you see in Telegram. If the file isn't touched for 15 minutes while the Mac is awake (`ALIVE_MAX`), you get an alert, and another message when the program is back. If the first line is `problem`, macping reports that too. `/status` lists all watched programs. To stop watching one, delete its file.
+
+These alerts go through Telegram, so pick a name that doesn't say more than you want Telegram to know.
+
+[session-simplex-bridge](https://github.com/lars4/session-simplex-bridge) supports this out of the box (`ALIVE_FILE`).
+
 ## How it works
 
 Four small processes share the work, so a slow network never delays the alarm:
@@ -134,6 +149,7 @@ Files live in `~/.macping/`:
 | `watch`, `beat` | present while watch mode is on (start time, last ping) |
 | `low` | battery level already warned about |
 | `heart` | time of the last check-in your server has confirmed |
+| `alive/` | sign-of-life files of the programs you watch |
 | `alarm*` | present only while the alarm rings (loop PID, volume and output device to restore) |
 | `err.log` | problems, with time stamps |
 

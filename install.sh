@@ -154,6 +154,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 install -m 755 "$SRC/macping.sh" "$DIR/macping.sh"
+mkdir -p "$DIR/alive"
 launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || {
   sleep 3
   launchctl bootstrap "gui/$(id -u)" "$PLIST"

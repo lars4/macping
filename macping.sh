@@ -40,6 +40,7 @@ WATCH_KEEP_AWAKE="${WATCH_KEEP_AWAKE:-1}" # 1 = no idle sleep while watch mode i
 POLL="${POLL:-1}"                         # seconds between power source checks
 LOW_BATTERY="${LOW_BATTERY-20 10}"        # warn at these battery levels (%), empty = never
 HEART_EVERY="${HEART_EVERY:-60}"          # seconds between check-ins with your server
+ALIVE_MAX="${ALIVE_MAX:-900}"             # alert when a watched program is silent this long (15 min)
 
 # Alarm (rings while unplugged in watch mode; volume rises step by step)
 ALARM_SOUND="${ALARM_SOUND:-/System/Library/Sounds/Sosumi.aiff}"
@@ -61,6 +62,7 @@ WATCH_FILE="$DIR/watch"          # exists while watch mode is on (holds the star
 BEAT_FILE="$DIR/beat"            # epoch of the last watch-mode message
 LOW_FILE="$DIR/low"              # lowest battery level already warned about
 HEART_FILE="$DIR/heart"          # epoch of the last check-in your server has confirmed
+ALIVE_DIR="$DIR/alive"           # one file per watched program, touched by that program
 LOC_APP="$DIR/MacPingLoc.app"
 AUDIO_OUT="$DIR/audio-out"       # CoreAudio helper: forces the built-in speakers
 ALARM_FLAG="$DIR/alarm"          # exists while the alarm runs (holds the loop's PID)
@@ -294,15 +296,68 @@ battery_warning() {
   alert "🪫 Battery at $1%, and the Mac is not plugged in"
 }
 
+# Other programs can be watched too: each one touches a file in $ALIVE_DIR regularly.
+# The file's name is what you see in Telegram, its first line says "ok" or "problem".
+# Delete the file to stop watching.
+
+mtime() { stat -f %m "$1" 2>/dev/null; }
+
+# alive_check NOW AWAKE_SINCE: one message when a program falls silent or reports a
+# problem, one when it is back. Time asleep does not count: nothing can run then.
+alive_check() {
+  local f name beat since word told
+  for f in "$ALIVE_DIR"/*; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    beat=$(mtime "$f"); is_num "$beat" || continue
+    word=""; read -r word < "$f"
+    told=""; [ -f "$ALIVE_DIR/.told.$name" ] && read -r told < "$ALIVE_DIR/.told.$name"
+    since=$beat; [ "$2" -gt "$since" ] && since=$2
+    if [ $(( $1 - since )) -gt "$ALIVE_MAX" ]; then
+      [ "$told" = silent ] && continue
+      echo silent > "$ALIVE_DIR/.told.$name"
+      alert "⚠️ $name: no sign of life since $(when "$beat")"
+    elif [ $(( $1 - beat )) -gt "$ALIVE_MAX" ]; then
+      continue     # just woke up, give it time
+    elif [ "$word" = problem ]; then
+      [ "$told" = problem ] && continue
+      echo problem > "$ALIVE_DIR/.told.$name"
+      alert "⚠️ $name is running but reports a problem"
+    elif [ -n "$told" ]; then
+      rm -f "$ALIVE_DIR/.told.$name"
+      alert "✅ $name is working again"
+    fi
+  done
+  for f in "$ALIVE_DIR"/.told.*; do
+    [ -f "$f" ] && [ ! -f "$ALIVE_DIR/${f##*/.told.}" ] && rm -f "$f"
+  done
+  return 0
+}
+
+# One line per watched program for /status.
+alive_lines() {
+  local f beat word
+  for f in "$ALIVE_DIR"/*; do
+    [ -f "$f" ] || continue
+    beat=$(mtime "$f"); is_num "$beat" || continue
+    word=""; read -r word < "$f"
+    if   [ $(( $(now) - beat )) -gt "$ALIVE_MAX" ]; then echo "⚠️ ${f##*/}: silent since $(when "$beat")"
+    elif [ "$word" = problem ]; then echo "⚠️ ${f##*/}: reports a problem"
+    else echo "🟢 ${f##*/} is working"; fi
+  done
+}
+
 sampler_loop() {
   ROLE=sampler
-  local t prev r pct ac kind first=1 failed=0
+  local t prev r pct ac kind first=1 failed=0 awake
+  awake=$(now)
   while kill -0 "$MAIN" 2>/dev/null; do
     r=$(reading)
     t=$(now)
     # A hole since the last sample means the Mac was asleep, off, or macping stopped.
     prev=$(read_num "$LAST_SEEN" "$t")
     if [ $(( t - prev )) -gt "$GAP" ]; then
+      awake=$t
       if   [ "$(boot_time)" -gt "$prev" ] 2>/dev/null; then kind=off
       elif [ -n "$first" ]; then kind=stopped
       else kind=sleep; fi
@@ -316,6 +371,7 @@ sampler_loop() {
     pct=$(battery_line | grep -o '^[0-9]*%' | tr -d '%')
     if [ "$(power_src)" = "AC Power" ]; then ac=1; else ac=0; fi
     battery_warning "$pct" "$ac"
+    alive_check "$t" "$awake"
     if [ -n "$r" ]; then
       failed=0
       echo "$t $r ${pct:--} $ac" >> "$SAMPLES"
@@ -408,6 +464,7 @@ status() {
   # "82%; discharging; 3:10 remaining present: true" -> "82%, discharging, 3:10 left"
   batt=$(battery_line | sed -E 's/ present:.*//; s/;? *\(no estimate\)//; s/; 0:00 remaining//; s/ remaining/ left/; s/; */, /g')
   [ -n "$batt" ] && echo "Battery $batt"
+  alive_lines
   echo
   usage
   echo
@@ -832,7 +889,7 @@ config_value() { sed -nE "s/^[[:space:]]*$1[[:space:]]*=//p" "$CONFIG" | tail -1
 
 ROLE=main
 MAIN=$$
-mkdir -p "$DIR" "$OUTBOX" || exit 1
+mkdir -p "$DIR" "$OUTBOX" "$ALIVE_DIR" || exit 1
 [ -r "$CONFIG" ] || { log "cannot read $CONFIG"; exit 1; }
 BOT_TOKEN=$(config_value BOT_TOKEN)
 CHAT_ID=$(config_value CHAT_ID)
